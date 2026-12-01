@@ -448,69 +448,112 @@ export function calculateActiveAlerts(data) {
     return refreshAlerts();
 }
 
+let pendingAlertsRefreshTimer = null;
+let inFlightAlertsPromise = null;
+
+/**
+ * Schedules a coalesced alerts evaluation so bursts of simultaneous sync events
+ * (e.g. cloud pull dispatching 4+ events) execute only once.
+ * @param {number} [delayMs=120]
+ */
+function scheduleAlertsRefresh(delayMs = 120) {
+    if (pendingAlertsRefreshTimer !== null) {
+        clearTimeout(pendingAlertsRefreshTimer);
+    }
+    pendingAlertsRefreshTimer = setTimeout(() => {
+        pendingAlertsRefreshTimer = null;
+        refreshAlerts().catch(() => {});
+    }, delayMs);
+}
+
 /**
  * Evaluates active alerts across maintenance items and legal documents from DB.
+ * Reuses hydrated in-memory store snapshots (vehicleProfile, telemetryLogs,
+ * telemetryEngineResults) to avoid redundant large IndexedDB reads and model recomputations.
  * Dispatches 'octane:alerts-updated' event.
  * @returns {Promise<typeof cachedAlerts>}
  */
 export async function refreshAlerts() {
+    if (inFlightAlertsPromise) {
+        return inFlightAlertsPromise;
+    }
+
+    const run = (async () => {
+        try {
+            const ss = (store && typeof store.getState === 'function') ? store.getState() : null;
+            const hasHydratedProfile = Boolean(ss && ss.vehicleProfile && typeof ss.vehicleProfile === 'object');
+            const hasHydratedLogs = Boolean(hasHydratedProfile && Array.isArray(ss.telemetryLogs));
+
+            const [maintenanceItems, legalDocs, logs, profile] = await Promise.all([
+                getMaintenanceItems().catch(() => (Array.isArray(ss?.maintenanceItems) ? ss.maintenanceItems : [])),
+                getLegalDocs().catch(() => []),
+                hasHydratedLogs ? Promise.resolve(ss.telemetryLogs) : getTelemetryLogs().catch(() => []),
+                hasHydratedProfile ? Promise.resolve(ss.vehicleProfile) : getVehicleProfile().catch(() => null),
+            ]);
+
+            const logMaxOdo = Array.isArray(logs) && logs.length > 0
+                ? Math.max(...logs.map(l => Number(l.odometer_reading) || 0))
+                : 0;
+            const profileOdo = Number(profile?.currentOdometer) || 0;
+            const gpsOdo = Number(profile?.gpsCache?.live?.totalMile) || 0;
+            const currentOdo = Math.max(logMaxOdo, profileOdo, gpsOdo, 0);
+
+            const gpsContext = {
+                gpsDays: profile?.gpsCache?.days || null,
+                tripsByDate: profile?.gpsCache?.tripsByDate || null,
+            };
+            const electricalHealth = analyzeElectricalHealth(
+                profile?.gpsCache?.voltageHistory || [],
+                profile?.gpsCache?.days || null,
+                profile?.gpsCache?.live || null
+            );
+
+            let fuelAnomalyAlert = null;
+            if (ss?.telemetryEngineResults && ss.telemetryEngineResults.fuelPhysicsModel !== undefined) {
+                fuelAnomalyAlert = ss.telemetryEngineResults.fuelPhysicsModel?.anomalyAlert || null;
+            } else if (Array.isArray(logs) && logs.length > 0) {
+                fuelAnomalyAlert = calculateTelemetryModel(logs, profile || {})?.fuelPhysicsModel?.anomalyAlert || null;
+            }
+
+            cachedAlerts = processAlertsData({
+                legalDocs,
+                maintenanceItems,
+                currentOdo,
+                fromDate: new Date(),
+                gpsContext,
+                electricalHealth,
+                fuelAnomalyAlert,
+            });
+
+            // Update global state store
+            if (store && typeof store.setState === 'function') {
+                store.setState({ activeAlerts: cachedAlerts });
+            }
+
+            // Dispatch update event
+            if (typeof window !== 'undefined') {
+                window.dispatchEvent(new CustomEvent('octane:alerts-updated', {
+                    detail: {
+                        ...cachedAlerts,
+                        alerts: cachedAlerts
+                    }
+                }));
+            }
+
+            return cachedAlerts;
+        } catch (err) {
+            console.error('[OCTANE ALERTS] Error calculating alerts:', err);
+            return cachedAlerts;
+        }
+    })();
+
+    inFlightAlertsPromise = run;
     try {
-        const [maintenanceItems, legalDocs, logs, profile] = await Promise.all([
-            getMaintenanceItems().catch(() => []),
-            getLegalDocs().catch(() => []),
-            getTelemetryLogs().catch(() => []),
-            getVehicleProfile().catch(() => null),
-        ]);
-
-        const logMaxOdo = Array.isArray(logs) && logs.length > 0
-            ? Math.max(...logs.map(l => Number(l.odometer_reading) || 0))
-            : 0;
-        const profileOdo = Number(profile?.currentOdometer) || 0;
-        const gpsOdo = Number(profile?.gpsCache?.live?.totalMile) || 0;
-        const currentOdo = Math.max(logMaxOdo, profileOdo, gpsOdo, 0);
-
-        const gpsContext = {
-            gpsDays: profile?.gpsCache?.days || null,
-            tripsByDate: profile?.gpsCache?.tripsByDate || null,
-        };
-        const electricalHealth = analyzeElectricalHealth(
-            profile?.gpsCache?.voltageHistory || [],
-            profile?.gpsCache?.days || null,
-            profile?.gpsCache?.live || null
-        );
-        const fuelAnomalyAlert = Array.isArray(logs) && logs.length > 0
-            ? (calculateTelemetryModel(logs, profile || {})?.fuelPhysicsModel?.anomalyAlert || null)
-            : null;
-
-        cachedAlerts = processAlertsData({
-            legalDocs,
-            maintenanceItems,
-            currentOdo,
-            fromDate: new Date(),
-            gpsContext,
-            electricalHealth,
-            fuelAnomalyAlert,
-        });
-
-        // Update global state store
-        if (store && typeof store.setState === 'function') {
-            store.setState({ activeAlerts: cachedAlerts });
+        return await run;
+    } finally {
+        if (inFlightAlertsPromise === run) {
+            inFlightAlertsPromise = null;
         }
-
-        // Dispatch update event
-        if (typeof window !== 'undefined') {
-            window.dispatchEvent(new CustomEvent('octane:alerts-updated', {
-                detail: {
-                    ...cachedAlerts,
-                    alerts: cachedAlerts
-                }
-            }));
-        }
-
-        return cachedAlerts;
-    } catch (err) {
-        console.error('[OCTANE ALERTS] Error calculating alerts:', err);
-        return cachedAlerts;
     }
 }
 
@@ -596,7 +639,7 @@ export function initAlertsEngine() {
     isInitialized = true;
 
     const trigger = () => {
-        refreshAlerts();
+        scheduleAlertsRefresh(120);
     };
 
     window.addEventListener('octane:maintenance-updated', trigger);
@@ -606,7 +649,4 @@ export function initAlertsEngine() {
     window.addEventListener('octane:logs-updated', trigger);
     window.addEventListener('octane:profile-updated', trigger);
     window.addEventListener('octane:refuel-added', trigger);
-
-    // Initial pass
-    refreshAlerts();
 }

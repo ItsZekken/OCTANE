@@ -318,6 +318,11 @@ export function getCanonicalTripKey(trip) {
     return `raw_${trip.date || ''}_${trip.startTimeHm || ''}_${trip.distanceKm ?? trip.mileageKm ?? ''}`;
 }
 
+function cloneTripShallow(trip) {
+    if (!trip || typeof trip !== 'object') return trip;
+    return { ...trip };
+}
+
 function mergeTwoTripRecords(baseTrip, incomingTrip, preferBaseScalars = false) {
     if (!baseTrip || typeof baseTrip !== 'object') return incomingTrip;
     if (!incomingTrip || typeof incomingTrip !== 'object') return baseTrip;
@@ -326,11 +331,11 @@ function mergeTwoTripRecords(baseTrip, incomingTrip, preferBaseScalars = false) 
     const secondary = preferBaseScalars ? incomingTrip : baseTrip;
     const merged = { ...primary };
 
-    // Always preserve the richest trackPoints geometry from either side
+    // Always preserve the richest trackPoints geometry from either side without JSON round-tripping
     const priPts = Array.isArray(primary.trackPoints) ? primary.trackPoints : [];
     const secPts = Array.isArray(secondary.trackPoints) ? secondary.trackPoints : [];
     if (secPts.length > priPts.length) {
-        merged.trackPoints = JSON.parse(JSON.stringify(secPts));
+        merged.trackPoints = secPts.slice();
     }
 
     // Backfill endpoint coordinates & addresses if missing in primary
@@ -367,6 +372,10 @@ function mergeTwoTripRecords(baseTrip, incomingTrip, preferBaseScalars = false) 
  * @returns {Array<Object>}
  */
 export function mergeDayTripLists(baseList = [], incomingList = [], options = {}) {
+    if (baseList === incomingList) {
+        return Array.isArray(baseList) ? baseList.map(cloneTripShallow) : [];
+    }
+
     const preferBaseScalars = Boolean(options.preferBaseScalars);
     const hasBase = Array.isArray(baseList) && baseList.length > 0;
     const hasIncoming = Array.isArray(incomingList) && incomingList.length > 0;
@@ -375,10 +384,10 @@ export function mergeDayTripLists(baseList = [], incomingList = [], options = {}
         return [];
     }
     if (!hasBase) {
-        return JSON.parse(JSON.stringify(incomingList));
+        return incomingList.map(cloneTripShallow);
     }
     if (!hasIncoming) {
-        return JSON.parse(JSON.stringify(baseList));
+        return baseList.map(cloneTripShallow);
     }
 
     const byKey = new Map();
@@ -388,7 +397,7 @@ export function mergeDayTripLists(baseList = [], incomingList = [], options = {}
         if (!bt || typeof bt !== 'object') continue;
         const key = getCanonicalTripKey(bt);
         if (!key) continue;
-        byKey.set(key, JSON.parse(JSON.stringify(bt)));
+        byKey.set(key, cloneTripShallow(bt));
         if (bt.id) idToKey.set(String(bt.id), key);
     }
 
@@ -400,11 +409,11 @@ export function mergeDayTripLists(baseList = [], incomingList = [], options = {}
         }
         const existing = byKey.get(key);
         if (existing) {
-            const combined = mergeTwoTripRecords(existing, JSON.parse(JSON.stringify(inc)), preferBaseScalars);
+            const combined = mergeTwoTripRecords(existing, cloneTripShallow(inc), preferBaseScalars);
             byKey.set(key, combined);
             if (combined.id) idToKey.set(String(combined.id), key);
         } else {
-            const clonedInc = JSON.parse(JSON.stringify(inc));
+            const clonedInc = cloneTripShallow(inc);
             byKey.set(key, clonedInc);
             if (clonedInc.id) idToKey.set(String(clonedInc.id), key);
         }
@@ -415,6 +424,7 @@ export function mergeDayTripLists(baseList = [], incomingList = [], options = {}
 
 /**
  * Union-merges two `tripsByDate` maps without dropping dates, trips, or `trackPoints`.
+ * Uses reference-equality fast paths so unchanged dates incur O(1) cost.
  *
  * @param {Object|null} baseMap
  * @param {Object|null} incomingMap
@@ -422,6 +432,9 @@ export function mergeDayTripLists(baseList = [], incomingList = [], options = {}
  * @returns {Object}
  */
 export function mergeTripsByDateMaps(baseMap = null, incomingMap = null, options = {}) {
+    if (baseMap && incomingMap && baseMap === incomingMap) {
+        return { ...baseMap };
+    }
     const safeBase = (baseMap && typeof baseMap === 'object') ? baseMap : {};
     const safeIncoming = (incomingMap && typeof incomingMap === 'object') ? incomingMap : {};
     const allDates = new Set([...Object.keys(safeBase), ...Object.keys(safeIncoming)]);
@@ -431,12 +444,20 @@ export function mergeTripsByDateMaps(baseMap = null, incomingMap = null, options
         const bVal = safeBase[dateKey];
         const iVal = safeIncoming[dateKey];
 
-        if (Array.isArray(bVal) && Array.isArray(iVal)) {
-            out[dateKey] = mergeDayTripLists(bVal, iVal, options);
+        if (bVal === iVal && Array.isArray(bVal)) {
+            out[dateKey] = bVal;
+        } else if (Array.isArray(bVal) && Array.isArray(iVal)) {
+            if (iVal.length === 0 && bVal.length > 0) {
+                out[dateKey] = bVal;
+            } else if (bVal.length === 0 && iVal.length === 0) {
+                out[dateKey] = [];
+            } else {
+                out[dateKey] = mergeDayTripLists(bVal, iVal, options);
+            }
         } else if (Array.isArray(iVal)) {
-            out[dateKey] = JSON.parse(JSON.stringify(iVal));
+            out[dateKey] = iVal.length > 0 ? iVal.map(cloneTripShallow) : [];
         } else if (Array.isArray(bVal)) {
-            out[dateKey] = JSON.parse(JSON.stringify(bVal));
+            out[dateKey] = bVal;
         }
     }
 
@@ -531,11 +552,12 @@ export function mergeGpsDaysMaps(baseDays = null, incomingDays = null) {
 }
 
 function mergeVoltageHistoryLists(baseList, incomingList) {
+    if (baseList && incomingList && baseList === incomingList) return baseList;
     const hasBase = Array.isArray(baseList) && baseList.length > 0;
     const hasInc = Array.isArray(incomingList) && incomingList.length > 0;
     if (!hasBase && !hasInc) return undefined;
-    if (!hasBase) return JSON.parse(JSON.stringify(incomingList));
-    if (!hasInc) return JSON.parse(JSON.stringify(baseList));
+    if (!hasBase) return incomingList.map(x => (x && typeof x === 'object' ? { ...x } : x));
+    if (!hasInc) return baseList.map(x => (x && typeof x === 'object' ? { ...x } : x));
 
     const seen = new Set();
     const combined = [];
@@ -582,16 +604,26 @@ function mergeGpsCacheObjects(baseCache = null, incomingCache = null, options = 
         next.live = inc.live || b.live;
     }
 
-    if (b.days || inc.days) {
-        next.days = mergeGpsDaysMaps(b.days, inc.days);
+    if (b.days && inc.days) {
+        next.days = b.days === inc.days ? b.days : mergeGpsDaysMaps(b.days, inc.days);
+    } else if (b.days || inc.days) {
+        next.days = inc.days || b.days;
     }
 
-    if (b.tripsByDate || inc.tripsByDate) {
-        next.tripsByDate = mergeTripsByDateMaps(b.tripsByDate, inc.tripsByDate, { preferBaseScalars });
+    if (b.tripsByDate && inc.tripsByDate) {
+        next.tripsByDate = b.tripsByDate === inc.tripsByDate
+            ? b.tripsByDate
+            : mergeTripsByDateMaps(b.tripsByDate, inc.tripsByDate, { preferBaseScalars });
+    } else if (b.tripsByDate || inc.tripsByDate) {
+        next.tripsByDate = inc.tripsByDate || b.tripsByDate;
     }
 
-    if (b.tripsMeta || inc.tripsMeta) {
-        next.tripsMeta = mergeTripsMetaMaps(b.tripsMeta, inc.tripsMeta);
+    if (b.tripsMeta && inc.tripsMeta) {
+        next.tripsMeta = b.tripsMeta === inc.tripsMeta
+            ? b.tripsMeta
+            : mergeTripsMetaMaps(b.tripsMeta, inc.tripsMeta);
+    } else if (b.tripsMeta || inc.tripsMeta) {
+        next.tripsMeta = inc.tripsMeta || b.tripsMeta;
     }
 
     if (b.syncedDayWindows || inc.syncedDayWindows) {
@@ -1468,7 +1500,13 @@ export function mergeVehicleProfileRecords(local, incoming) {
     const primary = incomingWinsScalars ? incoming : local;
     const secondary = incomingWinsScalars ? local : incoming;
 
-    const merged = JSON.parse(JSON.stringify(primary));
+    const {
+        gpsCache: _priGpsCache,
+        gpsConfig: _priGpsConfig,
+        learnedGasStations: _priStations,
+        ...priScalars
+    } = primary;
+    const merged = JSON.parse(JSON.stringify(priScalars));
 
     // Always preserve non-empty local GPS password when cloud payload scrubbed it
     const resolvedPassword = primary.gpsConfig?.password || local.gpsConfig?.password || incoming.gpsConfig?.password || '';

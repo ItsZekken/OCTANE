@@ -302,7 +302,9 @@ export function computeCyclePhysicalTelemetry(startDate, endDate, gpsDaysMap = {
     if (!startDate || !endDate || !gpsDaysMap || typeof gpsDaysMap !== 'object') {
         return null;
     }
-    const keys = Object.keys(gpsDaysMap).filter(d => d >= startDate && d <= endDate).sort();
+    const keys = startDate === endDate
+        ? (gpsDaysMap[startDate] ? [startDate] : [])
+        : Object.keys(gpsDaysMap).filter(d => d >= startDate && d <= endDate).sort();
     if (keys.length === 0) return null;
 
     let gpsKm = 0;

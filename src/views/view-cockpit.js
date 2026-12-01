@@ -44,6 +44,7 @@ import {
     computeCockpitGpsSummary
 } from '../core/cockpit-analytics.js';
 import { openGhostRaceModal, detectRecurrentRoute } from './modal-ghost-race.js';
+import { hasBlockingOverlay } from '../core/navigation-manager.js';
 
 export { detectRecurrentRoute } from './modal-ghost-race.js';
 
@@ -72,6 +73,9 @@ let cockpitState = {
 
 // Canvas animation handle & state
 let animFrameId = null;
+let canvasResumeTimer = null;
+let canvasResizeObserver = null;
+let pendingRefreshRaf = null;
 let currentContainer = null;
 let boundListeners = [];
 let storeUnsubscribe = null;
@@ -465,11 +469,12 @@ export function renderCockpit(container, options = {}) {
     if (!container) return;
     currentContainer = container;
 
+    const ss = (store && typeof store.getState === 'function') ? store.getState() : null;
+
     // Pull from reactive store defaults if available
-    if (store && typeof store.getState === 'function') {
-        const ss = store.getState();
+    if (ss) {
         if (ss.vehicleProfile) {
-            cockpitState.vehicleProfile = { ...cockpitState.vehicleProfile, ...ss.vehicleProfile };
+            cockpitState.vehicleProfile = ss.vehicleProfile;
         }
         if (ss.scopeFilter) cockpitState.scope = ss.scopeFilter;
         if (ss.currentUnit) cockpitState.unit = ss.currentUnit;
@@ -487,18 +492,31 @@ export function renderCockpit(container, options = {}) {
     }
 
     if (options.vehicleProfile) {
-        cockpitState.vehicleProfile = { ...cockpitState.vehicleProfile, ...options.vehicleProfile };
+        cockpitState.vehicleProfile = options.vehicleProfile;
     }
     if (options.scope !== undefined) cockpitState.scope = options.scope;
     if (options.unit !== undefined) cockpitState.unit = options.unit;
     if (options.fuelPriceCop !== undefined) cockpitState.fuelPriceCop = Number(options.fuelPriceCop);
 
-    // Compute mathematical model (gracefully handles empty logs)
-    cockpitState.model = calculateTelemetryModel(cockpitState.logs || [], cockpitState.vehicleProfile, {
-        scope: cockpitState.scope,
-        unit: cockpitState.unit,
-        fuelPriceCop: cockpitState.fuelPriceCop
-    });
+    // Reuse precomputed model from store when inputs are identical (eliminates duplicate startup/sync calc)
+    const storePrice = Number(ss?.vehicleProfile?.fuelPriceCop || ss?.fuelPriceCop || 16000);
+    const canReuseStoreModel = Boolean(
+        ss?.telemetryEngineResults &&
+        cockpitState.logs === ss.telemetryLogs &&
+        cockpitState.vehicleProfile === ss.vehicleProfile &&
+        cockpitState.scope === (ss.scopeFilter || 'full_era') &&
+        Number(cockpitState.fuelPriceCop || storePrice) === storePrice
+    );
+
+    if (canReuseStoreModel) {
+        cockpitState.model = ss.telemetryEngineResults;
+    } else {
+        cockpitState.model = calculateTelemetryModel(cockpitState.logs || [], cockpitState.vehicleProfile, {
+            scope: cockpitState.scope,
+            unit: cockpitState.unit,
+            fuelPriceCop: cockpitState.fuelPriceCop
+        });
+    }
 
     ensureCockpitStyles();
     renderActiveCockpit(container);
@@ -1105,29 +1123,85 @@ function initLiquidCanvas() {
         if (Math.random() < 0.25) disturbFluid(0.16);
     };
 
-    if (animFrameId) cancelAnimationFrame(animFrameId);
+    if (animFrameId) {
+        cancelAnimationFrame(animFrameId);
+        animFrameId = null;
+    }
+    if (canvasResumeTimer) {
+        clearTimeout(canvasResumeTimer);
+        canvasResumeTimer = null;
+    }
+    if (canvasResizeObserver) {
+        try { canvasResizeObserver.disconnect(); } catch (_) {}
+        canvasResizeObserver = null;
+    }
+
+    let cachedW = 0;
+    let cachedH = 0;
+    let cachedDpr = Math.min(window.devicePixelRatio || 1, 2);
+    let cachedIsLight = document.documentElement.getAttribute('data-theme') === 'light';
+    let frameCounter = 0;
+
+    const measureCanvas = () => {
+        if (!canvas.isConnected) return;
+        const rect = canvas.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+            cachedW = rect.width;
+            cachedH = rect.height;
+            cachedDpr = Math.min(window.devicePixelRatio || 1, 2);
+            const targetW = Math.round(cachedW * cachedDpr);
+            const targetH = Math.round(cachedH * cachedDpr);
+            if (canvas.width !== targetW || canvas.height !== targetH) {
+                canvas.width = targetW;
+                canvas.height = targetH;
+            }
+        }
+    };
+
+    measureCanvas();
+    if (typeof ResizeObserver === 'function') {
+        canvasResizeObserver = new ResizeObserver(() => measureCanvas());
+        canvasResizeObserver.observe(canvas);
+    }
+
+    function scheduleNextFrame() {
+        if (!canvas.isConnected) return;
+        const isPaused = (typeof document !== 'undefined' && document.hidden) || hasBlockingOverlay();
+        if (isPaused) {
+            animFrameId = null;
+            canvasResumeTimer = setTimeout(() => {
+                canvasResumeTimer = null;
+                if (canvas.isConnected) {
+                    animFrameId = requestAnimationFrame(renderLoop);
+                }
+            }, 300);
+            return;
+        }
+        animFrameId = requestAnimationFrame(renderLoop);
+    }
 
     function renderLoop() {
         if (!canvas.isConnected) return;
 
-        const dpr = window.devicePixelRatio || 1;
-        const rect = canvas.getBoundingClientRect();
-        if (rect.width === 0 || rect.height === 0) {
-            if (canvas.isConnected) {
-                animFrameId = requestAnimationFrame(renderLoop);
-            }
+        if ((typeof document !== 'undefined' && document.hidden) || hasBlockingOverlay()) {
+            scheduleNextFrame();
             return;
         }
 
-        if (canvas.width !== Math.round(rect.width * dpr) || canvas.height !== Math.round(rect.height * dpr)) {
-            canvas.width = Math.round(rect.width * dpr);
-            canvas.height = Math.round(rect.height * dpr);
+        if (cachedW === 0 || cachedH === 0) {
+            measureCanvas();
+            if (cachedW === 0 || cachedH === 0) {
+                scheduleNextFrame();
+                return;
+            }
         }
+
+        const dpr = cachedDpr;
+        const w = cachedW;
+        const h = cachedH;
 
         ctx.save();
         ctx.scale(dpr, dpr);
-        const w = rect.width;
-        const h = rect.height;
         const cx = w / 2;
         const cy = h / 2;
         const radius = Math.min(w, h) * 0.45;
@@ -1141,7 +1215,10 @@ function initLiquidCanvas() {
         fluidPhysics.wavePhase1 += 0.038 + Math.abs(fluidPhysics.sloshEnergy) * 0.035;
         fluidPhysics.wavePhase2 -= 0.028;
 
-        const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+        if ((frameCounter++ & 31) === 0) {
+            cachedIsLight = document.documentElement.getAttribute('data-theme') === 'light';
+        }
+        const isLight = cachedIsLight;
         const isReserve = fluidPhysics.currentPct <= 14.5;
         const primaryColor = isReserve ? '#F43F5E' : '#FF5500';
 
@@ -1293,11 +1370,11 @@ function initLiquidCanvas() {
         ctx.stroke();
 
         ctx.restore();
-        animFrameId = requestAnimationFrame(renderLoop);
+        scheduleNextFrame();
     }
 
     updateSightGlassAndWarp();
-    animFrameId = requestAnimationFrame(renderLoop);
+    scheduleNextFrame();
 }
 
 /**
@@ -2630,6 +2707,108 @@ async function handleJsonImportFile(file) {
 }
 
 /**
+ * Extracts a lightweight signature of the single newest cached GPS trip (the only trip shown on Cockpit).
+ */
+function getLatestTripSignature(tripsByDate) {
+    if (!tripsByDate || typeof tripsByDate !== 'object') return '';
+    let latestDate = '';
+    for (const dk of Object.keys(tripsByDate)) {
+        const list = tripsByDate[dk];
+        if (Array.isArray(list) && list.length > 0 && dk > latestDate) {
+            latestDate = dk;
+        }
+    }
+    if (!latestDate) return '';
+    const list = tripsByDate[latestDate];
+    let latestTrip = list[0];
+    let latestMs = Number(latestTrip?.startTimeMs) || 0;
+    for (let i = 1; i < list.length; i++) {
+        const ms = Number(list[i]?.startTimeMs) || 0;
+        if (ms >= latestMs) {
+            latestMs = ms;
+            latestTrip = list[i];
+        }
+    }
+    return `${latestDate}|${latestTrip?.id || ''}|${latestTrip?.distanceKm || ''}|${list.length}`;
+}
+
+/**
+ * Determines whether a vehicleProfile update actually changes anything displayed in the Cockpit.
+ * Returns false when background GPS archiving only appends older historical months into tripsByDate,
+ * preventing unnecessary full-DOM rebuilds while the driver scrolls or taps the Cockpit.
+ */
+function didCockpitProfileChange(prevProfile, nextProfile) {
+    if (!prevProfile || !nextProfile) return true;
+    if (prevProfile === nextProfile) return false;
+
+    const scalarKeys = [
+        'name', 'svgModel', 'vehicleColor', 'tankCapacityLiters', 'tankCapacityGallons',
+        'reserveLiters', 'fuelPriceCop', 'benchmarkEff', 'defaultEfficiencyKmGal',
+        'routineDailyKm', 'gaugeStyle', 'sensorFusion', 'fuseSensors', 'currentOdometer'
+    ];
+    for (const k of scalarKeys) {
+        if (prevProfile[k] !== nextProfile[k]) return true;
+    }
+
+    if (Boolean(prevProfile.gpsConfig?.enabled) !== Boolean(nextProfile.gpsConfig?.enabled)) return true;
+    const prevStations = Array.isArray(prevProfile.learnedGasStations) ? prevProfile.learnedGasStations.length : 0;
+    const nextStations = Array.isArray(nextProfile.learnedGasStations) ? nextProfile.learnedGasStations.length : 0;
+    if (prevStations !== nextStations) return true;
+
+    const pc = prevProfile.gpsCache || {};
+    const nc = nextProfile.gpsCache || {};
+
+    // Compare live GPS snapshot
+    const pl = pc.live || null;
+    const nl = nc.live || null;
+    if (Boolean(pl) !== Boolean(nl)) return true;
+    if (pl && nl) {
+        if (
+            pl.syncedAt !== nl.syncedAt ||
+            pl.totalMile !== nl.totalMile ||
+            pl.todayMile !== nl.todayMile ||
+            pl.externalVoltage !== nl.externalVoltage ||
+            pl.accStatus !== nl.accStatus ||
+            pl.speed !== nl.speed ||
+            pl.address !== nl.address
+        ) {
+            return true;
+        }
+    }
+
+    if (pc.physicalSensitivity !== nc.physicalSensitivity) return true;
+    if (pc.lastSyncedAt !== nc.lastSyncedAt) return true;
+    if (pc.days !== nc.days) return true;
+
+    // Compare ONLY the latest trip displayed in the Cockpit ribbon (ignore older historical backfill dates)
+    if (pc.tripsByDate !== nc.tripsByDate) {
+        if (getLatestTripSignature(pc.tripsByDate) !== getLatestTripSignature(nc.tripsByDate)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/**
+ * Coalesces bursts of reactive updates (store + custom events) into a single animation frame render.
+ */
+function scheduleCockpitRefresh() {
+    if (!currentContainer) return;
+    if (typeof requestAnimationFrame !== 'function') {
+        refreshCockpit();
+        return;
+    }
+    if (pendingRefreshRaf !== null) return;
+    pendingRefreshRaf = requestAnimationFrame(() => {
+        pendingRefreshRaf = null;
+        if (currentContainer) {
+            refreshCockpit();
+        }
+    });
+}
+
+/**
  * Sets up global custom event listeners once for synchronization.
  */
 function setupGlobalEvents() {
@@ -2645,8 +2824,11 @@ function setupGlobalEvents() {
                 needsRefresh = true;
             }
             if (state.vehicleProfile !== prevState.vehicleProfile && state.vehicleProfile) {
-                cockpitState.vehicleProfile = { ...cockpitState.vehicleProfile, ...state.vehicleProfile };
-                needsRefresh = true;
+                const prevProfile = cockpitState.vehicleProfile;
+                cockpitState.vehicleProfile = state.vehicleProfile;
+                if (didCockpitProfileChange(prevProfile, state.vehicleProfile)) {
+                    needsRefresh = true;
+                }
             }
             if (state.scopeFilter && state.scopeFilter !== cockpitState.scope) {
                 cockpitState.scope = state.scopeFilter;
@@ -2662,7 +2844,7 @@ function setupGlobalEvents() {
             }
 
             if (needsRefresh) {
-                refreshCockpit();
+                scheduleCockpitRefresh();
             }
         });
     }
@@ -2672,20 +2854,23 @@ function setupGlobalEvents() {
         if (key === 'scope') cockpitState.scope = value;
         if (key === 'unit') cockpitState.unit = value;
         if (key === 'fuelPriceCop') cockpitState.fuelPriceCop = Number(value);
-        refreshCockpit();
+        scheduleCockpitRefresh();
     };
 
     const onLogsUpdated = (e) => {
         if (e.detail && Array.isArray(e.detail.logs)) {
             cockpitState.logs = e.detail.logs;
-            refreshCockpit();
+            scheduleCockpitRefresh();
         }
     };
 
     const onProfileUpdated = (e) => {
         if (e.detail && e.detail.vehicleProfile) {
-            cockpitState.vehicleProfile = { ...cockpitState.vehicleProfile, ...e.detail.vehicleProfile };
-            refreshCockpit();
+            const prevProfile = cockpitState.vehicleProfile;
+            cockpitState.vehicleProfile = e.detail.vehicleProfile;
+            if (didCockpitProfileChange(prevProfile, e.detail.vehicleProfile)) {
+                scheduleCockpitRefresh();
+            }
         }
     };
 
@@ -2732,6 +2917,10 @@ function clearGlobalEvents() {
  * Refreshes the cockpit view with current state.
  */
 export function refreshCockpit() {
+    if (pendingRefreshRaf !== null) {
+        cancelAnimationFrame(pendingRefreshRaf);
+        pendingRefreshRaf = null;
+    }
     if (currentContainer) {
         renderCockpit(currentContainer, {
             logs: cockpitState.logs,
@@ -2751,9 +2940,21 @@ export function destroyCockpit() {
     clearChassisAnimation();
     clearDrumCascade();
     closeKpiDetailModal();
+    if (pendingRefreshRaf !== null) {
+        cancelAnimationFrame(pendingRefreshRaf);
+        pendingRefreshRaf = null;
+    }
     if (animFrameId) {
         cancelAnimationFrame(animFrameId);
         animFrameId = null;
+    }
+    if (canvasResumeTimer) {
+        clearTimeout(canvasResumeTimer);
+        canvasResumeTimer = null;
+    }
+    if (canvasResizeObserver) {
+        try { canvasResizeObserver.disconnect(); } catch (_) {}
+        canvasResizeObserver = null;
     }
     clearGlobalEvents();
     if (currentContainer) {

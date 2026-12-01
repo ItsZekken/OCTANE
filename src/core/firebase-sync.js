@@ -91,7 +91,7 @@ export function initFirebase() {
         googleProvider.setCustomParameters({ prompt: 'select_account' });
 
         // Listen for Auth changes and update store
-        onAuthStateChanged(auth, async (user) => {
+        onAuthStateChanged(auth, (user) => {
             if (user) {
                 store.setState({
                     user: {
@@ -102,12 +102,12 @@ export function initFirebase() {
                     },
                     syncStatus: 'syncing',
                 });
-                // Attempt initial cloud sync on login
-                try {
-                    await pullFromCloud();
-                } catch (pullErr) {
-                    console.warn('[OCTANE SYNC] Pull on login skipped or failed:', pullErr.message);
-                }
+                // Defer initial cloud pull slightly so Cockpit first paint & interaction stay instant
+                setTimeout(() => {
+                    pullFromCloud({ silent: true }).catch((pullErr) => {
+                        console.warn('[OCTANE SYNC] Pull on login skipped or failed:', pullErr.message);
+                    });
+                }, 400);
             } else {
                 store.setState({ user: null, syncStatus: 'offline' });
             }
@@ -224,9 +224,139 @@ const CLOUD_VOLTAGE_HISTORY_CAP = 180;
 const CLOUD_NOTIFIED_STOPS_CAP = 60;
 const CLOUD_MAX_TRIPS_DATES = 120;
 
+function extractMainProfile(stores) {
+    if (!stores || typeof stores !== 'object') return null;
+    if (Array.isArray(stores.vehicle_profile)) {
+        return stores.vehicle_profile.find((p) => p && p.id === 'main') || stores.vehicle_profile[0] || null;
+    }
+    if (stores.vehicle_profile && typeof stores.vehicle_profile === 'object') {
+        return stores.vehicle_profile;
+    }
+    return null;
+}
+
+/**
+ * Checks whether an incoming cloud vehicle_profile carries any newer metadata,
+ * day summaries, trip dates, or gas stations not already present locally.
+ * Used to skip expensive IDB merge + full UI re-renders when cloud == local.
+ */
+function hasIncomingCloudProfileChanges(localProfile, cloudProfile) {
+    if (!cloudProfile || typeof cloudProfile !== 'object') return false;
+    if (!localProfile || typeof localProfile !== 'object') return true;
+
+    const localTs = localProfile.updatedAt ? (Date.parse(localProfile.updatedAt) || 0) : 0;
+    const cloudTs = cloudProfile.updatedAt ? (Date.parse(cloudProfile.updatedAt) || 0) : 0;
+    if (cloudTs > localTs) return true;
+
+    const localStations = Array.isArray(localProfile.learnedGasStations) ? localProfile.learnedGasStations.length : 0;
+    const cloudStations = Array.isArray(cloudProfile.learnedGasStations) ? cloudProfile.learnedGasStations.length : 0;
+    if (cloudStations > localStations) return true;
+
+    const lc = localProfile.gpsCache || {};
+    const cc = cloudProfile.gpsCache || {};
+    if ((cc.lastSyncedAt || '') > (lc.lastSyncedAt || '')) return true;
+    if ((cc.lastTripsSyncedAt || '') > (lc.lastTripsSyncedAt || '')) return true;
+
+    const localDays = lc.days && typeof lc.days === 'object' ? lc.days : {};
+    const cloudDays = cc.days && typeof cc.days === 'object' ? cc.days : {};
+    for (const dk of Object.keys(cloudDays)) {
+        if (!(dk in localDays)) return true;
+    }
+
+    const localTrips = lc.tripsByDate && typeof lc.tripsByDate === 'object' ? lc.tripsByDate : {};
+    const cloudTrips = cc.tripsByDate && typeof cc.tripsByDate === 'object' ? cc.tripsByDate : {};
+    for (const dk of Object.keys(cloudTrips)) {
+        const cArr = cloudTrips[dk];
+        const lArr = localTrips[dk];
+        if (Array.isArray(cArr) && cArr.length > 0 && (!Array.isArray(lArr) || lArr.length < cArr.length)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+function sanitizeProfileForCloud(profile) {
+    if (!profile || typeof profile !== 'object') return profile;
+    const { gpsCache: rawCache, gpsConfig: rawConfig, ...restProfile } = profile;
+    const cleanProfile = JSON.parse(JSON.stringify(restProfile));
+
+    if (rawConfig && typeof rawConfig === 'object') {
+        cleanProfile.gpsConfig = {
+            ...JSON.parse(JSON.stringify(rawConfig)),
+            password: ''
+        };
+    }
+
+    if (rawCache && typeof rawCache === 'object') {
+        const {
+            tripsByDate: rawTripsByDate,
+            tripsMeta: rawTripsMeta,
+            voltageHistory: rawVoltageHistory,
+            notifiedStopIds: rawNotifiedStopIds,
+            ...restCache
+        } = rawCache;
+
+        const cleanCache = JSON.parse(JSON.stringify(restCache));
+
+        // Strip heavy trackPoints WHILE cloning — never JSON-stringify raw trackPoints arrays
+        if (rawTripsByDate && typeof rawTripsByDate === 'object') {
+            const cleanTripsByDate = {};
+            for (const dateKey of Object.keys(rawTripsByDate)) {
+                const dayTrips = rawTripsByDate[dateKey];
+                if (Array.isArray(dayTrips)) {
+                    cleanTripsByDate[dateKey] = dayTrips.map((trip) => {
+                        if (!trip || typeof trip !== 'object') return trip;
+                        const { trackPoints: _stripTrackPoints, ...lightTrip } = trip;
+                        return { ...lightTrip };
+                    });
+                } else {
+                    cleanTripsByDate[dateKey] = dayTrips;
+                }
+            }
+            cleanCache.tripsByDate = cleanTripsByDate;
+        }
+
+        if (rawTripsMeta && typeof rawTripsMeta === 'object') {
+            const cleanMeta = {};
+            for (const dateKey of Object.keys(rawTripsMeta)) {
+                const meta = rawTripsMeta[dateKey];
+                if (meta && typeof meta === 'object') {
+                    const {
+                        tracksUnavailable: _tu,
+                        emptyUpstreamConfirmed: _euc,
+                        ...restMeta
+                    } = meta;
+                    cleanMeta[dateKey] = { ...restMeta };
+                } else {
+                    cleanMeta[dateKey] = meta;
+                }
+            }
+            cleanCache.tripsMeta = cleanMeta;
+        }
+
+        if (Array.isArray(rawVoltageHistory)) {
+            const sliced = rawVoltageHistory.length > CLOUD_VOLTAGE_HISTORY_CAP
+                ? rawVoltageHistory.slice(-CLOUD_VOLTAGE_HISTORY_CAP)
+                : rawVoltageHistory;
+            cleanCache.voltageHistory = sliced.map((s) => (s && typeof s === 'object' ? { ...s } : s));
+        }
+
+        if (Array.isArray(rawNotifiedStopIds)) {
+            cleanCache.notifiedStopIds = rawNotifiedStopIds.length > CLOUD_NOTIFIED_STOPS_CAP
+                ? rawNotifiedStopIds.slice(-CLOUD_NOTIFIED_STOPS_CAP)
+                : rawNotifiedStopIds.slice();
+        }
+
+        cleanProfile.gpsCache = cleanCache;
+    }
+
+    return cleanProfile;
+}
+
 /**
  * Sanitizes an IndexedDB snapshot before uploading to Cloud Firestore:
- * - Deep-clones snapshot safely without mutating the original object
+ * - Deep-clones snapshot safely without mutating the original object or serializing heavy `trackPoints`
  * - Strips heavy `trackPoints` arrays from `gpsCache.tripsByDate[dateKey]`
  * - Caps `gpsCache.voltageHistory` (latest 180) and `gpsCache.notifiedStopIds` (latest 60)
  * - Clears `gpsConfig.password` so GPS credentials stay exclusively local
@@ -240,58 +370,32 @@ export function sanitizeSnapshotForCloud(snapshot) {
         return {};
     }
 
-    const cloned = JSON.parse(JSON.stringify(snapshot));
-    const stores = cloned.stores;
+    const { stores: rawStores, ...topRest } = snapshot;
+    const cloned = JSON.parse(JSON.stringify(topRest));
     const profiles = [];
 
-    if (stores && typeof stores === 'object') {
-        if (Array.isArray(stores.vehicle_profile)) {
-            for (const p of stores.vehicle_profile) {
-                if (p && typeof p === 'object') profiles.push(p);
-            }
-        } else if (stores.vehicle_profile && typeof stores.vehicle_profile === 'object') {
-            profiles.push(stores.vehicle_profile);
-        }
-    }
-
-    for (const profile of profiles) {
-        if (profile.gpsConfig && typeof profile.gpsConfig === 'object') {
-            profile.gpsConfig.password = '';
-        }
-
-        const gpsCache = profile.gpsCache;
-        if (gpsCache && typeof gpsCache === 'object') {
-            if (gpsCache.tripsByDate && typeof gpsCache.tripsByDate === 'object') {
-                for (const dateKey of Object.keys(gpsCache.tripsByDate)) {
-                    const dayTrips = gpsCache.tripsByDate[dateKey];
-                    if (Array.isArray(dayTrips)) {
-                        for (const trip of dayTrips) {
-                            if (trip && typeof trip === 'object' && 'trackPoints' in trip) {
-                                delete trip.trackPoints;
-                            }
-                        }
+    if (rawStores && typeof rawStores === 'object') {
+        const cleanStores = {};
+        for (const [storeName, storeVal] of Object.entries(rawStores)) {
+            if (storeName === 'vehicle_profile') {
+                if (Array.isArray(storeVal)) {
+                    const sanitizedArr = storeVal.map((p) => sanitizeProfileForCloud(p));
+                    cleanStores.vehicle_profile = sanitizedArr;
+                    for (const p of sanitizedArr) {
+                        if (p && typeof p === 'object') profiles.push(p);
                     }
+                } else if (storeVal && typeof storeVal === 'object') {
+                    const sanitizedObj = sanitizeProfileForCloud(storeVal);
+                    cleanStores.vehicle_profile = sanitizedObj;
+                    profiles.push(sanitizedObj);
+                } else {
+                    cleanStores.vehicle_profile = storeVal;
                 }
-            }
-
-            if (gpsCache.tripsMeta && typeof gpsCache.tripsMeta === 'object') {
-                for (const dateKey of Object.keys(gpsCache.tripsMeta)) {
-                    const meta = gpsCache.tripsMeta[dateKey];
-                    if (meta && typeof meta === 'object') {
-                        if ('tracksUnavailable' in meta) delete meta.tracksUnavailable;
-                        if ('emptyUpstreamConfirmed' in meta) delete meta.emptyUpstreamConfirmed;
-                    }
-                }
-            }
-
-            if (Array.isArray(gpsCache.voltageHistory) && gpsCache.voltageHistory.length > CLOUD_VOLTAGE_HISTORY_CAP) {
-                gpsCache.voltageHistory = gpsCache.voltageHistory.slice(-CLOUD_VOLTAGE_HISTORY_CAP);
-            }
-
-            if (Array.isArray(gpsCache.notifiedStopIds) && gpsCache.notifiedStopIds.length > CLOUD_NOTIFIED_STOPS_CAP) {
-                gpsCache.notifiedStopIds = gpsCache.notifiedStopIds.slice(-CLOUD_NOTIFIED_STOPS_CAP);
+            } else {
+                cleanStores[storeName] = storeVal !== undefined ? JSON.parse(JSON.stringify(storeVal)) : storeVal;
             }
         }
+        cloned.stores = cleanStores;
     }
 
     const encoder = new TextEncoder();
@@ -342,19 +446,29 @@ export async function syncToCloud() {
             store.setState({ syncStatus: 'syncing' });
 
             const docRef = doc(firestore, 'users', user.uid, 'snapshots', 'master');
+            let rawSnapshot = await exportAllStores();
 
-            // Fusionar primero lo que haya en la nube (p. ej. registros del celular) para no pisarlo con datos viejos
+            // Fusionar primero lo que haya en la nube (p. ej. registros del celular) solo si trae novedades
             try {
                 const cloudSnap = await getDoc(docRef);
                 if (cloudSnap.exists() && cloudSnap.data()?.stores) {
-                    await importAllStores(cloudSnap.data(), { merge: true });
-                    await refreshFromLocal();
+                    const cloudData = cloudSnap.data();
+                    const localFp = buildStoreFingerprint(rawSnapshot.stores);
+                    const cloudFp = buildStoreFingerprint(cloudData.stores);
+                    const profileChanged = hasIncomingCloudProfileChanges(
+                        extractMainProfile(rawSnapshot.stores),
+                        extractMainProfile(cloudData.stores)
+                    );
+                    if (localFp !== cloudFp || profileChanged) {
+                        await importAllStores(cloudData, { merge: true });
+                        await refreshFromLocal();
+                        rawSnapshot = await exportAllStores();
+                    }
                 }
             } catch (mergeErr) {
                 console.warn('[OCTANE SYNC] Pre-push merge skipped:', mergeErr.message);
             }
 
-            const rawSnapshot = await exportAllStores();
             const snapshot = sanitizeSnapshotForCloud(rawSnapshot);
 
             await setDoc(docRef, {
@@ -484,14 +598,23 @@ export async function pullFromCloud({ silent = false } = {}) {
         if (cloudData && cloudData.stores) {
             const beforeSnap = await exportAllStores();
             const beforeFp = buildStoreFingerprint(beforeSnap.stores);
-
-            await importAllStores(cloudData, { merge: true });
-            await refreshFromLocal();
-
-            const afterSnap = await exportAllStores();
-            const afterFp = buildStoreFingerprint(afterSnap.stores);
             const cloudFp = buildStoreFingerprint(cloudData.stores);
-            const changed = beforeFp !== afterFp;
+            const localProfile = extractMainProfile(beforeSnap.stores);
+            const cloudProfile = extractMainProfile(cloudData.stores);
+            const hasCloudProfileDelta = hasIncomingCloudProfileChanges(localProfile, cloudProfile);
+
+            let afterSnap = beforeSnap;
+            let afterFp = beforeFp;
+            let changed = false;
+
+            if (beforeFp !== cloudFp || hasCloudProfileDelta) {
+                await importAllStores(cloudData, { merge: true });
+                await refreshFromLocal();
+
+                afterSnap = await exportAllStores();
+                afterFp = buildStoreFingerprint(afterSnap.stores);
+                changed = beforeFp !== afterFp;
+            }
 
             // Si este dispositivo tenía registros locales no subidos aún, empujarlos sanitizados a Firestore
             if (afterFp !== cloudFp) {

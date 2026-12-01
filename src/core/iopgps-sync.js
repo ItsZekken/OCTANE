@@ -1536,16 +1536,23 @@ function isTripInCycleWindow(trip, dateKey, cycle) {
  */
 export function reconcileTripsAgainstClosedCycles(tripsByDate = {}, closedCycles = [], fuelPriceCop = 16000, options = {}) {
     if (!tripsByDate || typeof tripsByDate !== 'object') return {};
-    const cloned = {};
-    for (const dateKey of Object.keys(tripsByDate)) {
-        const list = tripsByDate[dateKey];
-        cloned[dateKey] = Array.isArray(list) ? list.map(t => (t && typeof t === 'object' ? { ...t } : t)) : list;
-    }
+
+    const cloned = { ...tripsByDate };
+    const clonedDates = new Set();
+    const ensureClonedDay = (dateKey) => {
+        if (!clonedDates.has(dateKey)) {
+            const list = cloned[dateKey];
+            cloned[dateKey] = Array.isArray(list) ? list.slice() : list;
+            clonedDates.add(dateKey);
+        }
+        return cloned[dateKey];
+    };
 
     const defaultPrice = Number(fuelPriceCop) > 0 ? Number(fuelPriceCop) : 16000;
     const calibratedKeys = new Set();
 
     if (Array.isArray(closedCycles) && closedCycles.length > 0) {
+        const sortedDateKeys = Object.keys(cloned).sort();
         for (const cycle of closedCycles) {
             if (!cycle || cycle.isFull === false) continue;
             const pumpGals = Number(cycle.gals ?? cycle.gallons) || 0;
@@ -1558,14 +1565,14 @@ export function reconcileTripsAgainstClosedCycles(tripsByDate = {}, closedCycles
 
             const hasCycleTs = isFiniteTsMs(cycle.startTimeMs) || isFiniteTsMs(cycle.endTimeMs);
             const refs = [];
-            for (const dateKey of Object.keys(cloned).sort()) {
+            for (const dateKey of sortedDateKeys) {
                 const inDateSpan = hasCycleTs
                     ? (dateKey >= startDate && dateKey <= endDate)
                     : (startDate === endDate ? dateKey === endDate : (dateKey > startDate && dateKey <= endDate));
                 if (!inDateSpan) continue;
 
                 const dayList = cloned[dateKey];
-                if (!Array.isArray(dayList)) continue;
+                if (!Array.isArray(dayList) || dayList.length === 0) continue;
                 dayList.forEach((t, idx) => {
                     if (t && typeof t === 'object' && isTripInCycleWindow(t, dateKey, cycle)) {
                         refs.push({ dateKey, idx, trip: t });
@@ -1576,8 +1583,19 @@ export function reconcileTripsAgainstClosedCycles(tripsByDate = {}, closedCycles
             if (refs.length === 0) continue;
             const reconciled = reconcileClosedCycleTrips(refs.map(r => r.trip), pumpGals, cyclePrice);
             refs.forEach((r, i) => {
-                if (reconciled[i]) {
-                    cloned[r.dateKey][r.idx] = reconciled[i];
+                const rec = reconciled[i];
+                if (rec) {
+                    const prev = r.trip;
+                    const changed = (
+                        prev.isCalibrated !== rec.isCalibrated ||
+                        prev.reconciledGallons !== rec.reconciledGallons ||
+                        prev.reconciledCostCop !== rec.reconciledCostCop ||
+                        prev.reconciliationFactor !== rec.reconciliationFactor
+                    );
+                    if (changed) {
+                        const dayArr = ensureClonedDay(r.dateKey);
+                        dayArr[r.idx] = rec;
+                    }
                     calibratedKeys.add(`${r.dateKey}::${r.idx}`);
                 }
             });
@@ -1590,34 +1608,53 @@ export function reconcileTripsAgainstClosedCycles(tripsByDate = {}, closedCycles
 
     for (const dateKey of Object.keys(cloned)) {
         const dayList = cloned[dateKey];
-        if (!Array.isArray(dayList)) continue;
+        if (!Array.isArray(dayList) || dayList.length === 0) continue;
         for (let idx = 0; idx < dayList.length; idx++) {
             if (calibratedKeys.has(`${dateKey}::${idx}`)) continue;
             const trip = dayList[idx];
             if (!trip || typeof trip !== 'object') continue;
 
-            if (
+            const hasStaleCalibration = (
                 trip.isCalibrated ||
                 trip.reconciledGallons !== undefined ||
                 trip.reconciledCostCop !== undefined ||
                 trip.reconciliationFactor !== undefined
-            ) {
-                delete trip.isCalibrated;
-                delete trip.reconciledGallons;
-                delete trip.reconciledCostCop;
-                delete trip.reconciliationFactor;
-            }
+            );
 
+            let nextRidgeGal = 0;
+            let nextRidgeCost = 0;
+            let needsRidgeUpdate = false;
             if (ridgeCoeffs) {
                 const km = Number(trip.distanceKm ?? trip.mileageKm) || 0;
                 if (km > 0) {
                     const ridgeGal = predictTripGallonsWithPhysics(trip, ridgeCoeffs);
                     if (ridgeGal > 0) {
-                        trip.estGallons = ridgeGal;
-                        trip.estCostCop = Math.round(ridgeGal * defaultPrice);
-                        trip.physicsModel = 'ridge';
+                        nextRidgeGal = ridgeGal;
+                        nextRidgeCost = Math.round(ridgeGal * defaultPrice);
+                        needsRidgeUpdate = (
+                            trip.estGallons !== nextRidgeGal ||
+                            trip.estCostCop !== nextRidgeCost ||
+                            trip.physicsModel !== 'ridge'
+                        );
                     }
                 }
+            }
+
+            if (hasStaleCalibration || needsRidgeUpdate) {
+                const dayArr = ensureClonedDay(dateKey);
+                const nextTrip = { ...trip };
+                if (hasStaleCalibration) {
+                    delete nextTrip.isCalibrated;
+                    delete nextTrip.reconciledGallons;
+                    delete nextTrip.reconciledCostCop;
+                    delete nextTrip.reconciliationFactor;
+                }
+                if (needsRidgeUpdate) {
+                    nextTrip.estGallons = nextRidgeGal;
+                    nextTrip.estCostCop = nextRidgeCost;
+                    nextTrip.physicsModel = 'ridge';
+                }
+                dayArr[idx] = nextTrip;
             }
         }
     }
@@ -2451,7 +2488,7 @@ export async function fetchGpsCycleTrips(startDateStr, endDateStr, options = {})
         }
 
         let mergedTripsByDate = mergeTripsByDateMaps(currentTripsByDate, windowTripsByDate);
-        if (closedCycles.length > 0 || engineSnap?.fuelPhysicsModel?.mode === 'ridge' || Object.keys(mergedTripsByDate).length > 0) {
+        if (normalizedTrips.length > 0 && (closedCycles.length > 0 || engineSnap?.fuelPhysicsModel?.mode === 'ridge')) {
             mergedTripsByDate = reconcileTripsAgainstClosedCycles(
                 mergedTripsByDate,
                 closedCycles,
@@ -2539,7 +2576,7 @@ export async function fetchGpsCycleTrips(startDateStr, endDateStr, options = {})
 
 /**
  * Non-blocking incremental historical archiver for GPS trips (`gpsCache.tripsByDate`).
- * Walks from `todayStr` backwards to `installDate` in <= 10-day chunks, skipping every
+ * Walks from `todayStr` backwards to `installDate` in <= 5-day chunks, skipping every
  * sealed past day and every zero-km day, permanently archiving past journeys in IndexedDB
  * so GPS DATA and Ghost Race accumulate full multi-cycle history with zero repeat API calls.
  *
@@ -2567,7 +2604,7 @@ export async function backfillMissingGpsTrips(options = {}) {
                 forceFullRefetch: Boolean(options.forceFullRefetch),
                 retryEmptyDrivenDays: Boolean(options.retryEmptyDrivenDays),
                 windowOrder: 'desc',
-                delayBetweenWindowsMs: options.delayBetweenWindowsMs !== undefined ? options.delayBetweenWindowsMs : 180,
+                delayBetweenWindowsMs: options.delayBetweenWindowsMs !== undefined ? options.delayBetweenWindowsMs : 450,
                 maxWindows: options.maxWindows,
                 maxConsecutiveFailures: 3,
                 onProgress: options.onProgress
@@ -2727,66 +2764,79 @@ export async function syncGpsTelemetry(options = {}) {
                 lastSyncedAt: new Date().toISOString()
             };
 
-            let updatedProfile = await saveVehicleProfile({
+            // 3. Recompute OCTANE Telemetry Model in memory BEFORE persisting so we only write IndexedDB once
+            const candidateProfile = {
                 ...profile,
                 gpsConfig: cfg,
                 gpsCache
-            });
-
-            // 3. Recompute OCTANE Telemetry Model with fused GPS cache
-            const logs = await getTelemetryLogs();
+            };
             const stateSnap = store.getState();
-            const engineResults = calculateTelemetryModel(logs, updatedProfile, {
+            const logs = (Array.isArray(stateSnap?.telemetryLogs) && stateSnap.telemetryLogs.length > 0)
+                ? stateSnap.telemetryLogs
+                : await getTelemetryLogs();
+            const engineResults = calculateTelemetryModel(logs, candidateProfile, {
                 scopeFilter: stateSnap.scopeFilter,
-                fuelPriceCop: updatedProfile.fuelPriceCop || stateSnap.fuelPriceCop
+                fuelPriceCop: candidateProfile.fuelPriceCop || stateSnap.fuelPriceCop
             });
 
             // Persist learned physicalSensitivity if changed by >= 0.005, and check station geofence stops
-            const prevSensitivity = Number(updatedProfile?.gpsCache?.physicalSensitivity) || 1.0;
+            const prevSensitivity = Number(candidateProfile?.gpsCache?.physicalSensitivity) || 1.0;
             const nextSensitivity = Number(engineResults?.learnedSensitivity) || 1.0;
             const sensitivityChanged = Math.abs(nextSensitivity - prevSensitivity) >= 0.005;
 
-            const todayCachedTrips = updatedProfile?.gpsCache?.tripsByDate?.[todayStr] || [];
+            const todayCachedTrips = candidateProfile?.gpsCache?.tripsByDate?.[todayStr] || [];
             const stationMatch = detectAndProcessStationStops({
                 trips: todayCachedTrips,
                 idles: [],
                 live,
-                profile: updatedProfile,
+                profile: candidateProfile,
                 telemetryLogs: logs
             });
 
+            const origTripsByDate = candidateProfile?.gpsCache?.tripsByDate;
             const hasTripsCache = Boolean(
-                updatedProfile?.gpsCache?.tripsByDate &&
-                Object.keys(updatedProfile.gpsCache.tripsByDate).length > 0
+                origTripsByDate &&
+                Object.keys(origTripsByDate).length > 0
             );
             const syncClosedCycles = engineResults?.closedCycles || [];
-            const reconciledTripsByDate = (hasTripsCache && (syncClosedCycles.length > 0 || engineResults?.fuelPhysicsModel?.mode === 'ridge'))
-                ? reconcileTripsAgainstClosedCycles(
-                    updatedProfile.gpsCache.tripsByDate,
+            let reconciledTripsByDate = null;
+            let didReconcileChange = false;
+            if (hasTripsCache && (syncClosedCycles.length > 0 || engineResults?.fuelPhysicsModel?.mode === 'ridge')) {
+                const candidateReconciled = reconcileTripsAgainstClosedCycles(
+                    origTripsByDate,
                     syncClosedCycles,
-                    Number(updatedProfile.fuelPriceCop || stateSnap.fuelPriceCop) || 16000,
+                    Number(candidateProfile.fuelPriceCop || stateSnap.fuelPriceCop) || 16000,
                     { fuelPhysicsModel: engineResults?.fuelPhysicsModel }
-                )
-                : null;
-
-            if (sensitivityChanged || stationMatch.matchedStop || reconciledTripsByDate) {
-                const enrichedCache = {
-                    ...(updatedProfile.gpsCache || gpsCache),
-                    ...(sensitivityChanged ? { physicalSensitivity: nextSensitivity } : {}),
-                    ...(reconciledTripsByDate ? {
-                        tripsByDate: reconciledTripsByDate,
-                        lastTripsReconciledAt: new Date().toISOString()
-                    } : {}),
-                    ...(stationMatch.matchedStop ? {
-                        notifiedStopIds: stationMatch.updatedNotifiedStopIds,
-                        pendingStationMatch: stationMatch.pendingStationMatch
-                    } : {})
-                };
-                updatedProfile = await saveVehicleProfile({
-                    ...updatedProfile,
-                    gpsCache: enrichedCache
-                }, reconciledTripsByDate ? { authoritativeTripsReconcile: true } : {}).catch(() => updatedProfile);
+                );
+                for (const dk of Object.keys(candidateReconciled)) {
+                    if (candidateReconciled[dk] !== origTripsByDate[dk]) {
+                        didReconcileChange = true;
+                        break;
+                    }
+                }
+                if (didReconcileChange) {
+                    reconciledTripsByDate = candidateReconciled;
+                }
             }
+
+            const finalGpsCache = {
+                ...gpsCache,
+                ...(sensitivityChanged ? { physicalSensitivity: nextSensitivity } : {}),
+                ...(reconciledTripsByDate ? {
+                    tripsByDate: reconciledTripsByDate,
+                    lastTripsReconciledAt: new Date().toISOString()
+                } : {}),
+                ...(stationMatch.matchedStop ? {
+                    notifiedStopIds: stationMatch.updatedNotifiedStopIds,
+                    pendingStationMatch: stationMatch.pendingStationMatch
+                } : {})
+            };
+
+            const updatedProfile = await saveVehicleProfile({
+                ...profile,
+                gpsConfig: cfg,
+                gpsCache: finalGpsCache
+            }, didReconcileChange ? { authoritativeTripsReconcile: true } : {});
 
             store.setState({
                 vehicleProfile: updatedProfile,
@@ -2803,14 +2853,27 @@ export async function syncGpsTelemetry(options = {}) {
             triggerCloudSync();
 
             // 4. Non-blocking incremental background archive of point-to-point trips
-            //    Permanently persists past trips (newest first) without blocking Cockpit live updates.
+            //    Permanently persists past trips (newest first) without blocking Cockpit startup or interaction.
             if (!options.skipTripsBackfill && (isBrowserRuntime() || options.backfillTrips === true)) {
-                backfillMissingGpsTrips({
-                    startDate: installDate,
-                    endDate: todayStr,
-                    retryEmptyDrivenDays: Boolean(options.forceFullBackfill || options.retryEmptyDrivenDays),
-                    silent: true
-                }).catch(() => {});
+                const startBackfill = () => {
+                    backfillMissingGpsTrips({
+                        startDate: installDate,
+                        endDate: todayStr,
+                        retryEmptyDrivenDays: Boolean(options.forceFullBackfill || options.retryEmptyDrivenDays),
+                        silent: true
+                    }).catch(() => {});
+                };
+                if (options.backfillTrips === true || options.forceFullBackfill) {
+                    startBackfill();
+                } else {
+                    setTimeout(() => {
+                        if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+                            window.requestIdleCallback(() => startBackfill(), { timeout: 2500 });
+                        } else {
+                            startBackfill();
+                        }
+                    }, 2200);
+                }
             }
 
             if (!options.silent) {

@@ -9,10 +9,21 @@
  * - El popup de novedades aparece una única vez por versión.
  */
 
-export const APP_VERSION = '1.0.15';
+export const APP_VERSION = '1.0.16';
 export const RELEASE_NOTES_STORAGE_KEY = 'octane_seen_release_version';
 
 export const RELEASES = Object.freeze([
+  Object.freeze({
+    version: '1.0.16',
+    date: '2026-12-01',
+    title: 'Nueva versión',
+    subtitle: 'Apertura más rápida y fluida sin perder tu GPS en vivo',
+    highlights: Object.freeze([
+      'Arranque mucho más ágil: el tablero principal abre al instante sin congelarse al iniciar la app.',
+      'Sincronización GPS silenciosa y ligera: tu kilometraje, batería y recorridos se actualizan en segundo plano sin trabar la pantalla.',
+      'Menor consumo de recursos al abrir ventanas o cambiar de aplicación, manteniendo las animaciones siempre suaves.'
+    ])
+  }),
   Object.freeze({
     version: '1.0.15',
     date: '2026-11-26',

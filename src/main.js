@@ -207,7 +207,7 @@ async function bootstrapApp() {
     console.warn('[OCTANE] IndexedDB initialization issue:', err);
   }
 
-  // 2. Load or seed vehicle profile
+  // 2. Load or seed vehicle profile (single read reused by getTelemetryLogs to avoid a second 30MB IDB read)
   let vehicleProfile = null;
   try {
     vehicleProfile = await getVehicleProfile();
@@ -220,25 +220,19 @@ async function bootstrapApp() {
     vehicleProfile = { ...DEFAULT_VEHICLE_PROFILE };
   }
 
-  // 3. Load Telemetry Logs
-  let telemetryLogs = [];
-  try {
-    telemetryLogs = await getTelemetryLogs();
-  } catch (err) {
-    console.warn('[OCTANE] Could not load telemetry logs from DB:', err);
-    telemetryLogs = [];
-  }
+  // 3. Load Telemetry Logs & Maintenance Items in parallel (passing vehicleProfile skips redundant IDB profile fetch)
+  const [telemetryLogs, maintenanceItems] = await Promise.all([
+    getTelemetryLogs(vehicleProfile).catch((err) => {
+      console.warn('[OCTANE] Could not load telemetry logs from DB:', err);
+      return [];
+    }),
+    getMaintenanceItems(true).catch((err) => {
+      console.warn('[OCTANE] Could not load maintenance items from DB:', err);
+      return [];
+    })
+  ]);
 
-  // 3b. Load Maintenance Items (Auto-seed if store is empty)
-  let maintenanceItems = [];
-  try {
-    maintenanceItems = await getMaintenanceItems(true);
-  } catch (err) {
-    console.warn('[OCTANE] Could not load maintenance items from DB:', err);
-    maintenanceItems = [];
-  }
-
-  // 4. Run Telemetry Engine on loaded logs
+  // 4. Run Telemetry Engine on loaded logs (reused directly by Cockpit without recomputing)
   const stateSnapshot = store.getState();
   const engineResults = calculateTelemetryModel(telemetryLogs, vehicleProfile, {
     scopeFilter: stateSnapshot.scopeFilter,
@@ -272,7 +266,18 @@ async function bootstrapApp() {
   renderFabContextual();
   updateFabContext(currentActiveView);
 
-  // 8. Initialize Modals Overlay (Reading, Refuel, Onboarding, Maintenance, Legal Doc, Ride Entry, Details)
+  // 8. Bind Global Event Listeners & Initial Route Resolution FIRST for instant first paint
+  setupGlobalListeners();
+
+  try {
+    if (window.location.hash) {
+      const currentState = (window.history.state && typeof window.history.state === 'object') ? window.history.state : {};
+      window.history.replaceState({ ...currentState, view: 'cockpit' }, '', window.location.pathname + window.location.search);
+    }
+  } catch (_) {}
+  await navigateTo('cockpit');
+
+  // 9. Initialize Modals Overlay, Tooltips & Alerts Engine (non-blocking after Cockpit first paint)
   initReadingModal();
   initRefuelModal();
   initOnboardingModal();
@@ -287,14 +292,12 @@ async function bootstrapApp() {
   initMicroTooltips();
   initViewportManager();
 
-  // Evaluate initial legal and maintenance alerts
-  try {
-    await refreshAlerts();
-  } catch (err) {
+  // Evaluate initial legal and maintenance alerts asynchronously (reuses store profile & model)
+  refreshAlerts().catch((err) => {
     console.warn('[OCTANE] Alerts initial evaluation issue:', err);
-  }
+  });
 
-  // 9. Initialize Firebase & Auth state listener
+  // 10. Initialize Firebase & Auth state listener (non-blocking)
   try {
     initFirebase();
     onAuthChange((user) => {
@@ -308,19 +311,7 @@ async function bootstrapApp() {
     console.warn('[OCTANE] Firebase initialization skipped or unavailable:', err);
   }
 
-  // 10. Bind Global Event Listeners
-  setupGlobalListeners();
-
-  // 11. Initial Route Resolution: Always start in Cockpit
-  try {
-    if (window.location.hash) {
-      const currentState = (window.history.state && typeof window.history.state === 'object') ? window.history.state : {};
-      window.history.replaceState({ ...currentState, view: 'cockpit' }, '', window.location.pathname + window.location.search);
-    }
-  } catch (_) {}
-  await navigateTo('cockpit');
-
-  // 12. Check first-time calibration / onboarding
+  // 11. Check first-time calibration / onboarding
   const hasTelemetry = Array.isArray(telemetryLogs) && telemetryLogs.length > 0;
   const isProfileConfigured = Boolean(vehicleProfile && (vehicleProfile.isConfigured === true || vehicleProfile.onboardingCompleted === true));
   const isFirstTimeOnboarding = !hasTelemetry && !isProfileConfigured;
@@ -335,15 +326,15 @@ async function bootstrapApp() {
     saveVehicleProfile(vehicleProfile).catch(() => {});
   }
 
-  // 12b. One-time human-readable release notes popup per update version
+  // 11b. One-time human-readable release notes popup per update version
   maybeShowReleaseNotes({ isFirstTimeOnboarding, delayMs: 320 });
 
-  // 13. Background IOPGPS Telemetry Sync (live odometer, voltage & incremental daily backfill from 2026-02-01)
+  // 12. Background IOPGPS Telemetry Sync (live odometer, voltage & paced incremental archive)
   setTimeout(() => {
     syncGpsTelemetry({ silent: true }).catch((err) => {
       console.warn('[OCTANE GPS] Background sync skipped:', err);
     });
-  }, 600);
+  }, 750);
 }
 
 /**

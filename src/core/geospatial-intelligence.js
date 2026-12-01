@@ -146,9 +146,22 @@ function extractTripGeo(trip, fallbackDate = '') {
   };
 }
 
+const semanticPlacesCache = new WeakMap();
+
+function buildSemanticCacheKey(learnedStations, customLabels) {
+  const stPart = Array.isArray(learnedStations)
+    ? learnedStations.map(s => `${s?.id || ''}:${s?.name || ''}:${s?.lat || ''}:${s?.lng || ''}:${s?.refuelCount || ''}`).join('|')
+    : '';
+  const lblPart = (customLabels && typeof customLabels === 'object')
+    ? Object.keys(customLabels).sort().map(k => `${k}=${customLabels[k]}`).join('|')
+    : '';
+  return `${stPart}##${lblPart}`;
+}
+
 /**
  * Passively discovers recurring semantic places (CASA, TRABAJO, learned stations)
  * from historical GPS trip endpoints using 120 m centroid running-average clustering.
+ * Memoized per `tripsByDate` object reference to avoid O(N*C) recomputation on every UI render.
  *
  * @param {Object} [tripsByDate={}]
  * @param {Array<Object>} [learnedStations=[]]
@@ -156,6 +169,15 @@ function extractTripGeo(trip, fallbackDate = '') {
  * @returns {{ home: Object|null, work: Object|null, stations: Array<Object>, allPlaces: Array<Object> }}
  */
 export function detectSemanticPlaces(tripsByDate = {}, learnedStations = [], customLabels = {}) {
+  const canCache = Boolean(tripsByDate && typeof tripsByDate === 'object');
+  const cacheKey = canCache ? buildSemanticCacheKey(learnedStations, customLabels) : '';
+  if (canCache) {
+    const byTrips = semanticPlacesCache.get(tripsByDate);
+    if (byTrips && byTrips.key === cacheKey && byTrips.dateCount === Object.keys(tripsByDate).length) {
+      return byTrips.result;
+    }
+  }
+
   const safeCustom = customLabels && typeof customLabels === 'object' ? customLabels : {};
   const stations = [];
 
@@ -185,6 +207,8 @@ export function detectSemanticPlaces(tripsByDate = {}, learnedStations = [], cus
     let best = null;
     let bestDist = Infinity;
     for (const c of clusters) {
+      // Fast degree bounding-box reject before trig Haversine (0.0016° lat ~ 178m > 120m radius)
+      if (Math.abs(lat - c.lat) > 0.0016 || Math.abs(lng - c.lng) > 0.0025) continue;
       const dist = calculateDistanceMeters(lat, lng, c.lat, c.lng);
       if (dist <= PLACE_CLUSTER_RADIUS_M && dist < bestDist) {
         bestDist = dist;
@@ -357,12 +381,22 @@ export function detectSemanticPlaces(tripsByDate = {}, learnedStations = [], cus
     ...stations
   ];
 
-  return {
+  const result = {
     home,
     work,
     stations,
     allPlaces
   };
+
+  if (canCache) {
+    semanticPlacesCache.set(tripsByDate, {
+      key: cacheKey,
+      dateCount: Object.keys(tripsByDate).length,
+      result
+    });
+  }
+
+  return result;
 }
 
 /**

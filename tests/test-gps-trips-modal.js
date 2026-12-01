@@ -14,12 +14,15 @@ import {
   classifyTripDatesToFetch,
   groupDatesIntoFetchWindows,
   isValidTravelApiResponse,
-  fetchGpsCycleTrips
+  fetchGpsCycleTrips,
+  reconcileTripsAgainstClosedCycles
 } from '../src/core/iopgps-sync.js';
 import {
   mergeTripsByDateMaps,
   mergeVehicleProfileRecords
 } from '../src/core/db-local.js';
+import { sanitizeSnapshotForCloud } from '../src/core/firebase-sync.js';
+import { detectSemanticPlaces } from '../src/core/geospatial-intelligence.js';
 import {
   calculateDistanceMeters,
   learnGasStation,
@@ -662,5 +665,54 @@ describe('Immutable-Past Incremental GPS Cache & Archiving', () => {
     assert.ok(settingsSrc.includes('id="gps-config-accordion-toggle"'), 'Accordion toggle button must exist');
     assert.ok(settingsSrc.includes('id="gps-config-accordion-body" class="hidden'), 'GPS form body must be collapsed by default');
     assert.equal(/<p[\s>]/i.test(settingsSrc), false, 'view-settings.js must keep zero <p> HTML tags');
+  });
+
+  test('startup-performance invariants: zero-copy unchanged dates, copy-on-write reconcile, fast cloud strip & WeakMap semantic cache', () => {
+    const day1Track = makeTrack(10.9587, -74.8067, 11.0181, -74.8516, 1795000000);
+    const day2Track = makeTrack(10.9587, -74.8067, 11.0181, -74.8516, 1795100000);
+    const baseTrips = {
+      '2026-09-01': [{ id: 't1', date: '2026-09-01', startTimeMs: 1795000000000, distanceKm: 12.1, estGallons: 0.35, estCostCop: 5600, trackPoints: day1Track }],
+      '2026-11-20': [{ id: 't2', date: '2026-11-20', startTimeMs: 1795100000000, distanceKm: 12.2, estGallons: 0.36, estCostCop: 5760, trackPoints: day2Track }]
+    };
+
+    // 1. mergeTripsByDateMaps preserves exact array references for untouched dates
+    const merged = mergeTripsByDateMaps(baseTrips, { '2026-11-20': baseTrips['2026-11-20'] });
+    assert.equal(merged['2026-09-01'], baseTrips['2026-09-01'], 'Untouched date array must keep exact reference');
+    assert.equal(merged['2026-11-20'], baseTrips['2026-11-20'], 'Identical incoming array must keep exact reference');
+
+    // 2. reconcileTripsAgainstClosedCycles is copy-on-write (untouched dates keep reference, modified dates do not mutate input)
+    const reconciled = reconcileTripsAgainstClosedCycles(
+      baseTrips,
+      [{ startDate: '2026-11-15', endDate: '2026-11-25', gals: 0.45, isFull: true }],
+      16000
+    );
+    assert.equal(reconciled['2026-09-01'], baseTrips['2026-09-01'], 'Out-of-cycle date must preserve array reference');
+    assert.notEqual(reconciled['2026-11-20'], baseTrips['2026-11-20'], 'Calibrated date must copy-on-write');
+    assert.equal(reconciled['2026-11-20'][0].isCalibrated, true);
+    assert.equal(baseTrips['2026-11-20'][0].isCalibrated, undefined, 'Input trip must never be mutated');
+
+    // 3. sanitizeSnapshotForCloud strips trackPoints and password without mutating original snapshot
+    const snapshot = {
+      version: 1,
+      stores: {
+        vehicle_profile: [{
+          id: 'main',
+          gpsConfig: { enabled: true, username: 'demo', password: 'local_only_password' },
+          gpsCache: { tripsByDate: baseTrips, tripsMeta: { '2026-09-01': { finalized: true, tracksUnavailable: true } } }
+        }],
+        telemetry_logs: []
+      }
+    };
+    const sanitized = sanitizeSnapshotForCloud(snapshot);
+    assert.equal(sanitized.stores.vehicle_profile[0].gpsConfig.password, '');
+    assert.equal('trackPoints' in sanitized.stores.vehicle_profile[0].gpsCache.tripsByDate['2026-09-01'][0], false);
+    assert.equal('tracksUnavailable' in sanitized.stores.vehicle_profile[0].gpsCache.tripsMeta['2026-09-01'], false);
+    assert.equal(snapshot.stores.vehicle_profile[0].gpsConfig.password, 'local_only_password', 'Original password must stay intact');
+    assert.equal(snapshot.stores.vehicle_profile[0].gpsCache.tripsByDate['2026-09-01'][0].trackPoints.length, day1Track.length, 'Original trackPoints must stay intact');
+
+    // 4. detectSemanticPlaces memoizes per tripsByDate object reference
+    const firstSem = detectSemanticPlaces(baseTrips, []);
+    const secondSem = detectSemanticPlaces(baseTrips, []);
+    assert.equal(firstSem, secondSem, 'Repeated detectSemanticPlaces calls with identical tripsByDate must hit WeakMap cache');
   });
 });
